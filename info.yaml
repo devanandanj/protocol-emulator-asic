@@ -7,9 +7,10 @@ project:
   language:     "Verilog"
   clock_hz:     50000000
 
-  # 6x4 is the chosen tile size, max is 8x4. Program memory is a
-  # 256x16 IHP SRAM macro (see src/config.json), not flip-flops.
-  tiles: "6x4"
+  # 8x4 is the chosen tile size (the competition maximum). 8x4 only widens
+  # the die vs 6x4; the height is unchanged, so the SRAM placement and PDN
+  # carry over. Program memory is a 256x16 IHP SRAM macro (src/config.json).
+  tiles: "8x4"
 
   top_module:  "tt_um_devanandanj_pemu"
 

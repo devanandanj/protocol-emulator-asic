@@ -43,4 +43,8 @@ CMakeFiles/
 
 # Personal notes
 notes.md
-writeup/
+# Keep the dev notebook (story.md) private; publish only the paper + its figures.
+writeup/*
+!writeup/paper.tex
+!writeup/figures/
+test/traces/

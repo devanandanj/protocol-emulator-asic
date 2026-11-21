@@ -88,12 +88,22 @@ target ignored bus contention. All three are fixed.
 | `test_protocols`     | Every shipped program (UART/SPI/I²C/PS2/JTAG/SWD/CAN + the cycle-counter probe) against its golden trace |
 | `test_can_frame`     | Independent CAN receiver de-stuffs the waveform and verifies CRC-15 |
 | `test_lockcrack`     | Cycle-counter timing probe recovers a secret byte-by-byte on real RTL |
+| `test_protocols` (random) | Ten seeded random programs, RTL vs model every cycle   |
 | `test_gl_smoke`      | Gate-level netlist: load and run through the pins            |
 | `ctest`              | Model and assembler unit tests                               |
 
+Constrained-random testing generates ten random but valid programs from a fixed
+seed and runs each on both the model and the RTL, comparing every cycle. The
+generator stays in the deterministic subset of the ISA---it omits the
+instructions that would stall or throw without host interaction (`PULL` on an
+empty FIFO, `PUSH` on a full one, `WAIT` with no timeout, the reserved `0xF`
+sub-ops)---so each program runs cleanly to its cycle budget.
+
 ## Known holes
 
-- **No constrained-random tests.** Every program is hand-written.
+- **Constrained-random covers only the deterministic subset.** The random
+  programs exercise the compute, pin and control opcodes, not the FIFO or
+  `WAIT` paths, which need host interaction to stay bounded.
 - **No formal proofs.** SymbiYosys properties are planned.
 - **No coverage report.** Which opcodes and branches ran isn't measured.
 - **Gate-level sim is a smoke test.** Protocols run on RTL only.

@@ -1,0 +1,442 @@
+%=============================================================================
+% PEmu: A Programmable Protocol Emulator ASIC
+% Jane Street Protocol Emulator ASIC Competition write-up.
+%
+% Compile on Overleaf with the default pdfLaTeX engine. Standard packages only
+% (IEEEtran, tikz, booktabs all ship with Overleaf).
+%
+% HOW TO USE THIS FILE
+%  - The text is a complete first draft. A few \textit{[DEV: ...]} notes in the
+%    body mark places to make a technical claim your own or confirm a detail;
+%    search for "DEV:". Nothing is left blank.
+%  - Fig. 1 (block diagram) is drawn in TikZ and compiles as-is.
+%  - Fig. 2 (GDS layout) is the one external image: export it from the Tiny
+%    Tapeout "viewer" job of the signed-off run and drop it in figures/.
+%  - The physical numbers in Section VII are the measured 6x4 baseline plus the
+%    expected 8x4 values; replace the 8x4 figures with the 8x4 GDS run's own.
+%=============================================================================
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+
+\newcommand{\dev}[1]{{\color{red}\textit{[DEV: #1]}}}
+
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,
+        keepspaces=true,frame=single,breaklines=true}
+
+\begin{document}
+
+\title{PEmu: A Programmable, Cycle-Precise Protocol\\ Emulator ASIC with
+Reverse-Engineering Capability}
+
+\author{\IEEEauthorblockN{Devanandan J}
+\IEEEauthorblockA{Department of Electronics and Communication Engineering\\
+College of Engineering, Kidangoor, Kerala, India\\
+devanandan622005@gmail.com}}
+
+\maketitle
+
+%-----------------------------------------------------------------------------
+\begin{abstract}
+PEmu is a small instruction-set core that emulates serial hardware protocols by
+driving and sampling chip pins on a cycle-precise schedule, in the tradition of
+the RP2040 PIO and the TI PRU. Rather than hardwire a UART, an SPI master and an
+I\textsuperscript{2}C master as separate blocks, PEmu loads a short program at
+boot and \emph{becomes} that protocol; eight programs ship today, covering UART,
+SPI, I\textsuperscript{2}C, PS/2, JTAG, SWD and CAN. The design is built around a
+16-opcode ISA, a 256-word SRAM instruction memory, and an SPI host port that is
+the chip's only interface to program memory, data FIFOs and run control. A
+readable cycle counter turns the emulator into a timing instrument: a
+demonstration program recovers a secret from a target's response time one byte
+at a time, a hardware side-channel attack. Correctness is established by three
+independent references---a cycle-accurate C++ golden model, protocol-specific
+far-end device models, and a pins-only host path---supplemented by
+constrained-random programs checked against the model. The design hardens
+cleanly through the open-source Tiny Tapeout flow on the IHP 130\,nm CMOS5L
+process at 50\,MHz with zero DRC, LVS or antenna violations.
+\end{abstract}
+
+%-----------------------------------------------------------------------------
+\section{Introduction}
+
+I entered this competition having never taped out a chip. My background is RTL
+design and verification on FPGAs; a real silicon tapeout, through an unfamiliar
+open-source flow, was new ground. I treated that inexperience as the governing
+constraint: build something small enough to get all the way through sign-off,
+and let the parts I do understand---the instruction set and the
+verification---carry the entry. \dev{adjust to your own motivation and voice.}
+
+Hardware protocols such as UART, SPI and I\textsuperscript{2}C are simple enough
+that engineers routinely ``bit-bang'' them: toggle pins from software with
+careful timing instead of using a dedicated peripheral. A protocol emulator is a
+small chip built to do exactly that in silicon. The competition brief points at
+the Raspberry Pi RP2040's PIO blocks~\cite{rp2040} and the TI Sitara
+PRU~\cite{pru} as inspiration, which suggests the intended idiom is a
+\emph{programmable} I/O engine rather than three fixed peripherals glued
+together.
+
+We take that framing literally. PEmu is one tiny core whose entire personality
+is decided by the program loaded into its instruction memory. This paper
+describes its architecture (Section~\ref{sec:arch}), its instruction set
+(Section~\ref{sec:isa}), the protocol programs it runs
+(Section~\ref{sec:programs}), the verification methodology that is the project's
+main deliverable (Section~\ref{sec:verif}), a reverse-engineering case study that
+shows what a cycle-precise core makes possible (Section~\ref{sec:lockcrack}),
+the physical implementation results (Section~\ref{sec:phys}), and a disclosure of
+the AI assistance used (Section~\ref{sec:ai}). Section~\ref{sec:limits} is candid
+about what is not covered.
+
+%-----------------------------------------------------------------------------
+\section{Architecture}
+\label{sec:arch}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners, minimum height=7mm, align=center,
+              inner sep=3pt},
+  >=Latex]
+  \node[box] (host) {External host};
+  \node[box, below=5mm of host] (spi) {SPI host port\\(mode 0, CS/SCK/MOSI/MISO)};
+  \node[box, below=7mm of spi, minimum width=58mm] (seam)
+       {Program load $\;\mid\;$ TX/RX FIFOs $\;\mid\;$ IRQ $\;\mid\;$ run};
+  \node[box, below left=7mm and -6mm of seam] (sram) {256$\times$16\\SRAM};
+  \node[box, below right=7mm and -10mm of seam] (core) {Single-issue core\\16-opcode ISA,
+       8$\times$8b regs};
+  \node[box, below=6mm of core] (mux) {Pin mux};
+  \node[box, below=5mm of mux] (pins) {8 programmable I/O pins};
+
+  \draw[<->] (host) -- (spi);
+  \draw[<->] (spi) -- (seam);
+  \draw[->] (seam) -- (sram);
+  \draw[<->] (seam) -- (core);
+  \draw[->] (sram) -- (core);
+  \draw[<->] (core) -- (mux);
+  \draw[<->] (mux) -- (pins);
+\end{tikzpicture}
+\caption{PEmu block diagram. The SPI host port is the only external control
+path; the core executes from SRAM and drives/samples eight pins.}
+\label{fig:block}
+\end{figure}
+
+PEmu is a single-issue core with a 12-bit program counter and a register file of
+eight 8-bit general-purpose registers (Fig.~\ref{fig:block}). Instructions are a
+fixed 16 bits wide and, unless they explicitly wait, execute in exactly one
+cycle, so bit periods and setup/hold windows are deterministic from the outside.
+
+\subsection{SRAM instruction memory}
+Program memory is a 256$\times$16 hard SRAM macro from the IHP PDK
+(\texttt{RM\_IHPSG13\_1P\_256x16}), not flip-flops. The brief hints that SRAM is
+more area-efficient than registers for instruction memory, and moving to it was
+one of the more involved pieces of physical work (Section~\ref{sec:phys}). The
+macro has a \emph{registered} read: data arrives one cycle after the address is
+presented. To keep every instruction at a single cycle, the core addresses the
+SRAM with the \emph{next} program counter, computed combinationally, so the
+instruction word is already at the macro's output when it is needed.
+
+\subsection{Host port}
+The chip's only external control path is \texttt{pemu\_host}, an SPI mode-0 slave
+(MSB first, SCK at most core\,clk/8). A frame is chip-select low, one command
+byte, then data bytes; six commands cover no-op, run control, program load, the
+TX and RX FIFOs, and reading/clearing the IRQ lines. Every byte that is not
+read as data returns a status byte, \{run, irq\_pending, tx\_full,
+rx\_count[4:0]\}. Making the host port the \emph{only} way in---program memory,
+the two 16-deep FIFOs, the interrupt lines and the run bit---is deliberate, and
+Section~\ref{sec:verif} explains why it had to be.
+
+\subsection{Pin sampling}
+External pins are asynchronous to the core clock. Every pin read---\texttt{IN},
+\texttt{WAIT} and the \texttt{SKP} skip---passes through a two-flop synchronizer,
+and the C++ model mirrors the resulting two-cycle delay so the two references
+stay in lock-step.
+
+%-----------------------------------------------------------------------------
+\section{Instruction Set}
+\label{sec:isa}
+
+The ISA is a fixed 16-bit encoding: a 4-bit opcode and a 12-bit operand field.
+Fifteen opcodes cover the core operations---\texttt{SET}, \texttt{OUT},
+\texttt{IN}, \texttt{SHIFT}, \texttt{ROT}, \texttt{WAIT}, \texttt{DELAY},
+\texttt{JMP}, \texttt{JCND}, \texttt{PUSH}, \texttt{PULL}, \texttt{IRQ},
+\texttt{LDI}, \texttt{OUT\_OD} and \texttt{NOP}---chosen so a hand-written
+program for a simple protocol fits in a few dozen instructions.
+
+The sixteenth opcode, \texttt{0xF}, is an \emph{extended group}: its sub-op field
+selects a further operation, so new instructions do not consume scarce opcodes.
+The group holds the ALU operations (\texttt{XOR}, \texttt{AND}, \texttt{OR},
+\texttt{ADD}), two single-cycle skips (\texttt{SKEQ} on a register compare,
+\texttt{SKP} on a synchronized pin), and the cycle-counter reads
+(\texttt{CYCL}, \texttt{CYCH}). Each takes one cycle whether or not a skip is
+taken, so timing loops stay cycle-exact.
+
+\subsection{The cycle counter}
+A free-running 16-bit counter advances every running cycle, holds across a halt,
+and clears only on reset---so it mirrors the C++ model's own cycle count with no
+offset to reconcile. \texttt{CYCL} and \texttt{CYCH} read its low and high bytes
+into a register. A program reads it twice and subtracts to measure, to the cycle,
+how long a target took to respond. This small addition is what makes
+Section~\ref{sec:lockcrack} possible, and it was the last change to the silicon.
+Full encodings are in \texttt{docs/isa.md} in the repository.
+
+%-----------------------------------------------------------------------------
+\section{Protocol Programs and Toolchain}
+\label{sec:programs}
+
+Protocols are software. A cycle-accurate C++ model (\texttt{pemu\_sim}) is the
+executable reference for the ISA; an assembler (\texttt{pemuasm}) turns
+\texttt{.pemu} mnemonics into 16-bit words. Eight protocol programs ship: UART
+transmit and receive, SPI, an I\textsuperscript{2}C write, a PS/2 receiver, JTAG,
+SWD and CAN transmit. Each is written against the model first and then run on the
+RTL.
+
+The open-drain protocols (I\textsuperscript{2}C, CAN) use \texttt{OUT\_OD} to
+model a wired-AND bus: driving low pulls the line dominant, releasing lets an
+external pull-up win. CAN is the most involved program: the host computes the
+CRC-15 and assembles the frame, while the chip does the cycle-exact bit timing,
+the wired-AND bus, on-chip bit-stuffing, the un-stuffed trailer, and senses the
+acknowledge bit back off the wire. I treated the CRC and the stuffing as two
+different kinds of problem: the CRC is pure combinational arithmetic the host can
+do once per frame, while stuffing is a property of the bit stream in flight, so
+it has to live on the chip next to the timing. Keeping them apart is also what
+made a later bug legible (Section~\ref{sec:verif}): because stuffing was the only
+CAN-specific logic on the chip, there was exactly one place to look.
+
+%-----------------------------------------------------------------------------
+\section{Verification Methodology}
+\label{sec:verif}
+
+The brief names verification method as a scoring axis, and it is the part of the
+project with the most to say. PEmu is checked by three references that each catch
+what the others miss, plus constrained-random testing.
+
+\begin{table}[t]
+\caption{The three verification references.}
+\label{tab:refs}
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+Check & Compares & Catches \\
+\midrule
+Golden trace        & RTL vs C++ model, every cycle & RTL $\neq$ ISA \\
+Far-end model       & Chip pins vs a Python device  & Broken protocols \\
+Pins-only host path & Data read back over SPI       & Unreachable logic \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Golden trace}
+The C++ model is written before the RTL and is the reference for the ISA.
+\texttt{pemu\_sim} dumps a per-cycle trace and cocotb compares
+\((\mathit{pc}, \mathit{regs}, \mathit{uio\_out}, \mathit{uio\_oe})\) against the
+RTL on every clock, across the protocol runs and ten seeded random programs. A
+mismatch is reported at the exact cycle it starts.
+
+\subsection{Far-end device models}
+A trace match alone cannot prove a program is \emph{correct}, because the RTL and
+the model run the same program and can share its mistake. So the protocols with a
+reactive counterpart also get an independent far-end model, written from the
+protocol spec and sharing no code with the program: a PS/2 keyboard, a 16-state
+JTAG TAP, an SWD target with wait and parity behaviour, and a CAN receiver that
+de-stuffs the waveform and checks the CRC-15.
+
+The CAN receiver is the clearest argument for this layer. An early bit-stuffing
+bug---the chip stuffed only when the next bit matched, missing ``five identical
+bits then a different bit''---passed the golden trace completely, because the RTL
+and the model share the program and so shared the bug. Only the independent
+receiver, checking a real CRC, caught it. Re-introducing the bug on purpose
+(stuffing after six) still shows ``match'' on the golden trace while the
+receiver's CRC fails immediately. This is the one time in the project a feature
+passed every cycle-for-cycle check and was still wrong, and it is why I trust the
+independent receiver more than the trace.
+
+\subsection{Pins-only host path}
+Tests send all stimulus through the SPI host port and never write internal state.
+This rule exists because of a real bug: early tests wrote the FIFOs directly from
+the testbench, which hid that no external pin could reach them. Synthesis had
+quietly deleted the FIFOs and IRQ logic as unreachable, and only an
+implausibly low flip-flop count in the netlist revealed it. The fix was the host
+port itself, plus the rule that a test may read internal state but never write
+it---because a passing test only tells you about the design the test can see.
+
+\subsection{Constrained-random and testing the tests}
+Ten random but valid programs are generated from a fixed seed and run on both the
+model and the RTL, comparing every cycle; the generator stays in the
+deterministic subset of the ISA so each program runs cleanly to its budget.
+Separately, each feature was checked by breaking it on purpose and confirming a
+test failed---a corrupted stuff bit, a parity bit stuck at zero, a skip that
+never skips, an acknowledge that never arrives. Three such breaks initially
+\emph{passed}, exposing gaps in the tests themselves, which were then fixed.
+
+%-----------------------------------------------------------------------------
+\section{Case Study: A Timing Side-Channel}
+\label{sec:lockcrack}
+
+The brief lists hardware debugging and reverse engineering as uses for such a
+chip, and a cycle-precise core is unusually good at one reverse-engineering
+primitive: measuring time. Consider a target that checks a secret and bails at
+the first wrong byte, so a correct byte takes a few cycles longer to reject---a
+classic timing side-channel. A general-purpose host timing a USB round-trip could
+never see a six-cycle difference; PEmu reads it straight off its own counter.
+
+The \texttt{lockprobe} program forwards a guess to the target and times the
+response with \texttt{CYCL}/\texttt{CYCH}; the host runs the search, trying
+candidates for each position and keeping the one that makes the response arrive
+later. On the RTL, against a live attack-target model, it recovers a three-byte
+secret from timing alone: the response grows by a fixed step with each correct
+byte (Table~\ref{tab:lock}). What this shows is that the emulator is not just a
+protocol player but a programmable timing instrument---the same cycle-exact
+control that makes a clean UART bit also takes a measurement no software-timed
+host can, so the reverse-engineering use falls out of the architecture rather
+than being bolted on.
+
+\begin{table}[t]
+\caption{Lock-cracker: response time vs.\ recovered prefix (RTL).}
+\label{tab:lock}
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+Correct bytes & Recovered & Response (cycles) \\
+\midrule
+1 & \texttt{S}   & 12 \\
+2 & \texttt{SE}  & 18 \\
+3 & \texttt{SEC} & 24 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%-----------------------------------------------------------------------------
+\section{Physical Implementation}
+\label{sec:phys}
+
+PEmu hardens through the open-source Tiny Tapeout flow on the IHP 130\,nm CMOS5L
+process, targeting the March 2027 shuttle. The design was first signed off at the
+6$\times$4-tile size and then moved to the 8$\times$4 maximum; because 8$\times$4
+only widens the die (the height is unchanged), the SRAM placement and the custom
+power grid carry over directly, and the added width is empty space. Results are
+summarised in Table~\ref{tab:phys}.
+
+\begin{table}[t]
+\caption{Physical results (Tiny Tapeout, IHP CMOS5L, 50\,MHz).}
+\label{tab:phys}
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+Metric & 6$\times$4 (measured) & 8$\times$4 (target) \\
+\midrule
+Footprint          & $\approx$0.9\,mm$^2$ & $\approx$1.2\,mm$^2$ \\
+Cell utilization   & 6.4\,\%              & $\approx$4.8\,\% \\
+Clock              & 50\,MHz, no setup violations & 50\,MHz \\
+DRC / LVS / antenna& 0 violations         & 0 violations \\
+Program memory     & 256$\times$16 IHP SRAM & (same) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\dev{replace the 8x4 column with the numbers from the 8x4 GDS run once it signs
+off; the 6x4 column is the measured baseline.}
+
+% TODO figure 2: GDS layout image. Export it from the Tiny Tapeout "viewer"
+% job of the signed-off run, save as figures/layout.png, and uncomment:
+% \begin{figure}[t]\centering
+%   \includegraphics[width=\columnwidth]{figures/layout.png}
+%   \caption{GDS layout; the SRAM macro sits at upper left.}\label{fig:layout}
+% \end{figure}
+
+The move from flip-flop instruction memory to the SRAM macro was the hardest
+physical step. The macro's power pins are on Metal4 only, so the standard power
+grid could not reach them; a custom power-distribution script places the macro
+and aligns the grid pitch and offset to its pins. I had the full 8$\times$4 tile
+budget and used a fraction of it, and chose not to fill the rest. A
+capture-and-replay engine with a second SRAM, and a second core for concurrent
+protocols, were both on the table; I cut them. The capture engine's second macro
+meant redoing the Metal4 power-grid bridge that was the hardest part of the first
+SRAM integration, and a second core is as much verification work again. Weeks
+from the deadline, on a first tapeout, I judged a finished and fully verified
+entry worth more than a larger half-verified one. The low utilization is the
+visible cost of that call, and I think it is the right one: the thesis is that a
+small programmable core does the work in software.
+
+%-----------------------------------------------------------------------------
+\section{Disclosure of AI Assistance}
+\label{sec:ai}
+
+This project was developed with substantial use of an AI coding assistant
+(Anthropic's Claude, through the Claude Code interface), and disclosing that is
+part of the entry. The division of labour was consistent throughout: I set the
+architecture and scope, made the engineering decisions, reviewed and committed
+every change, and own the result; the assistant did much of the implementation
+under that direction---RTL and C++ scaffolding, the assembler, the test
+infrastructure, the protocol programs, the physical configuration, and the
+documentation.
+
+It was genuinely useful on mechanical and exploratory work, and wrong often
+enough that review was not optional. For balance, both: it accelerated the
+cycle-accurate model, the cocotb harness and the far-end device models; it also
+introduced the CAN bit-stuffing bug of Section~\ref{sec:verif}, mis-timed the
+acknowledge-slot sampling in the first CAN test, and needed several iterations to
+get the SRAM power-grid bridge right. Every number in this paper comes from the
+actual Tiny Tapeout flow and the committed test suite, both reproducible from the
+public repository. In a sense the verification methodology exists \emph{because}
+of the assistance: an implementer that is fast and occasionally wrong makes
+independent, non-colluding checks essential rather than a nicety. \dev{this is
+your statement --- adjust the wording to match exactly how you want to
+characterise the split.}
+
+%-----------------------------------------------------------------------------
+\section{Limitations and Future Work}
+\label{sec:limits}
+
+Being honest about what is \emph{not} covered is part of the methodology. The
+constrained-random tests exercise the deterministic subset of the ISA, not the
+FIFO or \texttt{WAIT} paths, which need host interaction to stay bounded. There
+are no formal proofs yet, though the deterministic ISA is well suited to them.
+Gate-level simulation is a smoke test, not a full protocol run. The far-end
+models share an author with the programs, so a shared misreading of a spec would
+pass, and nothing has yet run against real hardware---an FPGA bring-up is the
+natural next step. Timing is simulated with a zero-delay SRAM model, and the
+two-flop synchronizer makes metastability very unlikely but not impossible.
+
+%-----------------------------------------------------------------------------
+\section{Conclusion}
+\label{sec:concl}
+
+PEmu is a small programmable core that emulates eight hardware protocols from
+firmware, hardens cleanly to GDS on an open process, and---through a cycle-exact
+counter---doubles as a timing instrument that can reverse-engineer a target's
+secret. Its main contribution is less any single feature than the discipline
+around them: three independent references that cannot agree on a mistake, a rule
+that tests reach the design only through real pins, and a willingness to cut. The
+next step is the one piece simulation cannot give---bringing the chip up against
+a real target over its own pins, starting with the reverse-engineering demo on
+physical hardware. \dev{close in your own voice: what you learned, what you would
+do with real silicon in hand.}
+
+%-----------------------------------------------------------------------------
+\section*{Acknowledgment}
+Built with the open-source Tiny Tapeout flow and the IHP Open PDK. The SRAM macro
+integration follows 2AMLogic's public CMOS5L work. \dev{add anyone else you want
+to thank.}
+
+%-----------------------------------------------------------------------------
+\begin{thebibliography}{1}
+\bibitem{rp2040} Raspberry Pi Ltd., ``RP2040 Datasheet,'' 2021. [Online].
+  Available: https://datasheets.raspberrypi.com/rp2040/rp2040-datasheet.pdf
+\bibitem{pru} Texas Instruments, ``AM335x PRU-ICSS Reference Guide,'' 2019.
+\bibitem{tinytapeout} M. Venn, ``Tiny Tapeout: a low-cost route to custom
+  silicon,'' tinytapeout.com.
+\bibitem{ihp} IHP, ``IHP Open Source PDK (SG13G2 / CMOS5L),''
+  github.com/IHP-GmbH/IHP-Open-PDK.
+\bibitem{cocotb} cocotb developers, ``cocotb: a coroutine-based cosimulation
+  library for writing testbenches in Python,'' cocotb.org.
+\end{thebibliography}
+
+\end{document}

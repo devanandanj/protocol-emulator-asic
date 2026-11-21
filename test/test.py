@@ -1061,6 +1061,53 @@ def _can_protocol(name, can_id, data, cycles, ack):
     return (name, hex_path, cycles, tx, events, rx_expect, irq_expect)
 
 
+# ---- Constrained-random programs. A random *valid* program is run on both the
+# C++ model and the RTL and compared cycle-for-cycle, closing the gap that every
+# program was hand-written. The generator avoids the few instructions that can
+# stall forever or throw in the model --- PULL on an empty FIFO, PUSH on a full
+# one, WAIT with no timeout, and the reserved 0xF sub-ops --- so every program
+# runs cleanly to the cycle budget. A fixed seed makes the set reproducible.
+import random as _random
+
+_RAND_SEED, _RAND_COUNT, _RAND_LEN, _RAND_CYCLES = 0x50454D55, 10, 24, 300
+
+
+def _rand_word(rng, length):
+    r = lambda: rng.randint(0, 7)            # register 0..7
+    p = lambda: rng.randint(0, 7)            # pin 0..7
+    a = lambda: rng.randint(0, length - 1)   # in-range jump target
+    builders = [
+        lambda: 0x0000,                                         # NOP
+        lambda: 0xC000 | (r() << 8) | rng.randint(0, 255),      # LDI
+        lambda: 0x1000 | (p() << 8) | rng.randint(0, 255),      # SET
+        lambda: 0x2000 | (p() << 8) | (r() << 4),               # OUT
+        lambda: 0x4000 | (p() << 8) | (r() << 4),               # IN
+        lambda: 0x3000 | (r() << 8) | (rng.randint(0, 1) << 7) | rng.randint(0, 8),  # SHIFT
+        lambda: 0xD000 | (r() << 8) | (rng.randint(0, 1) << 7) | rng.randint(0, 8),  # ROT
+        lambda: 0xE000 | (p() << 8) | (r() << 4),               # OUT_OD
+        lambda: 0xB000 | (rng.randint(0, 15) << 8),             # IRQ
+        lambda: 0x6000 | rng.randint(1, 8),                     # DELAY (small)
+        lambda: 0xF000 | (rng.randint(0, 7) << 8) | (r() << 4) | r(),  # EXT, sub 0..7
+        lambda: 0x8000 | (r() << 8) | (a() & 0xFF),             # JCND
+        lambda: 0x7000 | a(),                                   # JMP
+    ]
+    weights = [2, 4, 3, 3, 3, 3, 3, 2, 1, 2, 4, 1, 1]           # jumps rare
+    return rng.choices(builders, weights=weights, k=1)[0]()
+
+
+def _rand_programs():
+    """Write _RAND_COUNT random programs to hex files; return _PROTOCOLS rows."""
+    rng = _random.Random(_RAND_SEED)
+    rows = []
+    for i in range(_RAND_COUNT):
+        prog = [_rand_word(rng, _RAND_LEN) for _ in range(_RAND_LEN)]
+        prog[-1] = 0x7000 | (_RAND_LEN - 1)   # park: JMP-to-self so pc can't run off the end
+        hexp = _TRACE_DIR / f"rand_{i}.hex"
+        hexp.write_text("".join(f"{w:04x}\n" for w in prog))
+        rows.append((f"rand_{i}", hexp, _RAND_CYCLES, None, None, None, None))
+    return rows
+
+
 # Protocol configs:
 # (name, hex-file, cycles, tx-bytes, pin-events, rx-expect, irq-expect)
 _PROTOCOLS = [
@@ -1119,6 +1166,7 @@ if os.environ.get("GATES") != "yes" and _find_pemu_sim() is not None:
         _can_protocol("can_tx_ack", 0x123, [0xDE, 0xAD], 4200, ack=True),
         _can_protocol("can_tx_nak", 0x2AA, [0x0F, 0xF0, 0x3C], 4600, ack=False),
     ]
+    _PROTOCOLS += _rand_programs()
     _pre_generate_all_traces()
 
 
