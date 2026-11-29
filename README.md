@@ -34,11 +34,13 @@ just by loading a different program at boot.
   recover a secret from a lock's response time one byte at a time: a
   hardware timing side-channel, verified on RTL against a live attack
   target (`test_lockcrack`).
+- **Signed off** — hardens to GDS through the Tiny Tapeout flow at 8×4
+  tiles, 50 MHz, with 0 DRC/LVS/antenna violations on IHP CMOS5L.
 
 ## Verification story
 
 `test/test.py` drives the chip only through its pins, using the SPI
-host port. Its two main tests are:
+host port. Its core tests are:
 
 1. `test_step3` — a hand-written ISA walk that exercises every opcode
    at least once (34 clocks, direct assertions on `pc`, regs, and
@@ -67,6 +69,11 @@ can_tx_nak  4600 cycles match
 de-stuffs the chip's waveform and checks the CRC-15, so a stuffing or
 framing bug the shared model would also make is still caught.
 
+Beyond the hand-written programs, `test_protocols` also runs ten seeded
+constrained-random programs through the same cycle-for-cycle check, and
+`test_lockcrack` recovers a secret from the chip's response timing on
+RTL. `test_host_port` and `test_sram_prog_mem` cover the host seam.
+
 The full method, and what isn't covered yet, is in
 [docs/verification.md](docs/verification.md).
 
@@ -79,7 +86,7 @@ The full method, and what isn't covered yet, is in
 ├── docs/           ISA spec, architecture, TT datasheet source
 ├── model/          C++ cycle-accurate model of the ISA (pemu_sim)
 ├── asm/            C++ assembler for .pemu programs
-├── programs/       Verified protocol programs (uart_tx, uart_rx, spi, i2c_write, ps2, jtag, swd)
+├── programs/       Protocol programs (uart_tx, uart_rx, spi, i2c_write, ps2, jtag, swd, can_tx) + demos (lockprobe, cyctest)
 ├── CMakeLists.txt  Top-level CMake for model/ + asm/
 ├── info.yaml       Tiny Tapeout project metadata / pinout
 ├── PLAN.md         Multi-phase roadmap
@@ -111,8 +118,10 @@ cd test
 make
 ```
 
-`make` will invoke `pemu_sim` to regenerate the four golden traces at
-import time, then run cocotb's `test_step3` and `test_protocols`.
+`make` will invoke `pemu_sim` to regenerate the golden traces at import
+time (protocol programs plus the ten random ones), then run the cocotb
+tests (`test_step3`, `test_protocols`, `test_host_port`,
+`test_lockcrack`, `test_can_frame`, ...).
 
 Push to GitHub to run the Tiny Tapeout hardening flow
 (`.github/workflows/gds.yaml`): OpenLane synth + PnR + DRC/LVS on the
