@@ -39,6 +39,7 @@ jobs:
 
   viewer:
     needs: gds
+    if: github.ref == 'refs/heads/main'  # Pages deploy is main-only; skip on branches
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
