@@ -12,8 +12,8 @@
 %  - Fig. 1 (block diagram) is drawn in TikZ and compiles as-is.
 %  - Fig. 2 (GDS layout) is the one external image: export it from the Tiny
 %    Tapeout "viewer" job of the signed-off run and drop it in figures/.
-%  - The physical numbers in Section VII are the measured 6x4 baseline plus the
-%    expected 8x4 values; replace the 8x4 figures with the 8x4 GDS run's own.
+%  - The physical numbers in Section VII are measured: 6x4 from gds run
+%    42835051101 (10 Nov 2026), 8x4 from gds run 46364728630 (30 Nov 2026).
 %=============================================================================
 \documentclass[conference]{IEEEtran}
 
@@ -330,19 +330,20 @@ summarised in Table~\ref{tab:phys}.
 \centering
 \begin{tabular}{@{}lll@{}}
 \toprule
-Metric & 6$\times$4 (measured) & 8$\times$4 (target) \\
+Metric & 6$\times$4 & 8$\times$4 \\
 \midrule
 Footprint          & $\approx$0.9\,mm$^2$ & $\approx$1.2\,mm$^2$ \\
-Cell utilization   & 6.4\,\%              & $\approx$4.8\,\% \\
-Clock              & 50\,MHz, no setup violations & 50\,MHz \\
-DRC / LVS / antenna& 0 violations         & 0 violations \\
+Cell utilization   & 6.4\,\%              & 4.8\,\% \\
+Clock              & 50\,MHz               & 50\,MHz \\
+Setup violations   & 0                    & 0 \\
+DRC (TT precheck)  & clean                & clean \\
+LVS / antenna      & clean                & clean \\
 Program memory     & 256$\times$16 IHP SRAM & (same) \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\dev{replace the 8x4 column with the numbers from the 8x4 GDS run once it signs
-off; the 6x4 column is the measured baseline.}
+
 
 % TODO figure 2: GDS layout image. Export it from the Tiny Tapeout "viewer"
 % job of the signed-off run, save as figures/layout.png, and uncomment:
